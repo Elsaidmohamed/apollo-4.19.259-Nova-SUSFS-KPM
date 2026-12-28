@@ -51,7 +51,7 @@
 #endif
 
 KPM_NAME("kpm_hide");
-KPM_VERSION("1.0.0");
+KPM_VERSION("1.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Elsaidmohamed");
 KPM_DESCRIPTION("Comprehensive root/Zygisk hiding for unprivileged apps (additive layer over SUSFS).");
