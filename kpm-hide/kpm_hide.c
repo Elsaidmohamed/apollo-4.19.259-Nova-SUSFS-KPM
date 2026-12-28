@@ -51,7 +51,7 @@
 #endif
 
 KPM_NAME("kpm_hide");
-KPM_VERSION("1.2.0");
+KPM_VERSION("1.2.1");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Elsaidmohamed");
 KPM_DESCRIPTION("Comprehensive root/Zygisk hiding for unprivileged apps (additive layer over SUSFS).");
@@ -128,6 +128,7 @@ static const char *const hide_paths[] = {
     "/data/system/nyazygisk", "/data/system/zygisk",
     "/data/adb/nyazygisk", "/dev/nyazygisk",
     "/data/system/cn.geektang.privacyspace.vgysaBdCkiqP8hlEl8zH",
+    "/data/data/com.parallelc.micts", "/data/data/com.omarea.vtools",
     NULL,
 };
 
@@ -145,6 +146,7 @@ static const char *const hide_names[] = {
     "nbzygisk", "zygisk_next", "zygisknext",
     "nyazygisk", "nya_zygisk", "nyazygiskd",
     "cn.geektang.privacyspace.vgysaBdCkiqP8hlEl8zH",
+    "com.parallelc.micts", "com.omarea.vtools",
     "modules_update", "modules_update.img", "post-fs-data.d", "service.d",
     NULL,
 };
