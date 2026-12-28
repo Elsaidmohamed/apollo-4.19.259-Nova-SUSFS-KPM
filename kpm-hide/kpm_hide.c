@@ -122,6 +122,7 @@ static const char *const hide_paths[] = {
     "/data/adb/magisk.img", "/data/adb/magisk",
     "/data/system/nyazygisk", "/data/system/zygisk",
     "/data/adb/nyazygisk", "/dev/nyazygisk",
+    "/data/system/cn.geektang.privacyspace.vgysaBdCkiqP8hlEl8zH",
     NULL,
 };
 
@@ -138,6 +139,7 @@ static const char *const hide_names[] = {
     "tricky_store", "playintegrityfix", "keybox.xml",
     "nbzygisk", "zygisk_next", "zygisknext",
     "nyazygisk", "nya_zygisk", "nyazygiskd",
+    "cn.geektang.privacyspace.vgysaBdCkiqP8hlEl8zH",
     "modules_update", "modules_update.img", "post-fs-data.d", "service.d",
     NULL,
 };
