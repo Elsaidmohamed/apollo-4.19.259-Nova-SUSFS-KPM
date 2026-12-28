@@ -1,11 +1,20 @@
-[![Build Status](https://cloud.drone.io/api/badges/UtsavBalar1231/kernel_xiaomi_sm8250/status.svg?ref=refs/heads/android12-stable)](https://cloud.drone.io/UtsavBalar1231/kernel_xiaomi_sm8250)
-![Commits Count](https://img.shields.io/github/commits-since/UtsavBalar1231/kernel_xiaomi_sm8250/6.0.0/android12-stable)
-[![Hits](https://hits.seeyoufarm.com/api/count/incr/badge.svg?url=https%3A%2F%2Fgithub.com%2FUtsavBalar1231%2Fkernel_xiaomi_sm8250&count_bg=%2379C83D&title_bg=%23555555&icon=&icon_color=%23E7E7E7&title=hits&edge_flat=false)](https://hits.seeyoufarm.com)
-![Downloads](https://img.shields.io/github/downloads/UtsavBalar1231/kernel_xiaomi_sm8250/7.1.0/total)
+# Apollo 4.19.259 — SukiSU Nova + SUSFS v2.3.0 + KPM (SELinuxFix2)
 
-![logo](https://github.com/UtsavBalar1231/xda-stuff/raw/master/banner.png "logo was here")
+Xiaomi Mi 10T (Apollo) Linux 4.19.259 kernel (ROOT252 / Immensity-X tree) with SukiSU Nova v3.0.0 + SUSFS v2.3.0 (Non-GKI, 4.19 port) + KPM (KernelPatch) integrated.
 
-## Technical Information
-- [XDA Thread](https://utsavbalar.netlify.app/community/#xda)
-- [Telegram Support](https://utsavbalar.netlify.app/community/#telegram-groups)
-- [Donate](https://utsavbalar.netlify.app/donate)
+**This repository now contains only the latest device-verified build.** The previous upload was fully replaced on 2026-12-28 at the owner's request: source updated to commits `105c8192046e` (SUSFS+KPM merge), `8759bc41a0e7` (SELinux context/access fix) and `1641d3a9f202` (SELinux hiding completion), and the GitHub Release was recreated with assets from that exact build only. No old assets remain.
+
+Booted and tested on device: SUSFS, KPM, ADB root, LSM hooks, SELinux Enforcing, NyaZygisk, Camera and Wi-Fi working.
+
+## Release (flash this)
+
+Latest release assets (see Releases tab):
+
+- `IMMENSITY-X-APOLLO-SukiSU-Nova-v3.0.0-4.19.259-ROOT252-SUSFS-v2.3.0-KPM-Patched-SELinuxFix2.zip` — AnyKernel3 flashable zip (MIUI payload; `kernels/miui/Image` is the KernelPatch-patched SELinuxFix2 image). Flash on a MIUI-based ROM.
+- `Image.patched` — the KernelPatch-patched kernel image inside the zip.
+- `vmlinux` — unstripped vmlinux of this build.
+- `out.tar.gz` — full `out/` directory of this build for incremental rebuilds.
+
+## Build (incremental, no clean)
+
+Restore `out/` from the release asset, place `apollo-susfs-kpm.config` at `out/.config`, then run `./build.sh` (Clang/LLVM/LLD 14.0.6, `KSU_VERSION=30007`, `KSU_VERSION_FULL=v3.0.0-sukisu-nova`). Do not run `make clean`/`mrproper` and do not delete `out/`. Full details, conflict resolutions, KPM patching and the superkey are documented in `REPORT.md` / `REPORT.txt`; SELinux audit and fixes are in `SELINUX-AUDIT-2026-12-28.md`, `SELINUX-FIX-REPORT.md` and `SELINUX-COMPLETION-APPENDIX.md`. KernelPatch sources are in `kernelpatch/`; SUSFS/KernelSU patches are in `patches/`.

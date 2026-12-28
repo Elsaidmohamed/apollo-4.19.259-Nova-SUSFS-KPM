@@ -122,6 +122,23 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 
 // selinux_transaction_write hijack
 static ssize_t (*selinux_transaction_write_fn)(struct file *file, const char __user *buf, size_t size, loff_t *pos) __read_mostly = nullptr;
+// Audit completion 2026-12-28: same tracked-list match used by the
+// transaction hijack below. Kept tiny on purpose: the request is a
+// stack user buffer of up to PAGE_SIZE, parsed with sscanf into fixed
+// fields; tracked contexts are short, so the 128-byte scan window used
+// by the transaction path is enough here too.
+static bool ksu_validatetrans_should_destroy(const char __user *buf, size_t size)
+{
+	char kbuf[128];
+	size_t len = (size < 128) ? size : 127;
+
+	if (!!copy_from_user(kbuf, buf, len))
+		return false;
+
+	kbuf[len] = '\0';
+	return ksu_should_destroy_context(kbuf, len);
+}
+
 static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
 {
 	if (unlikely(!ksu_selinux_hide_enabled))
@@ -133,10 +150,20 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 	if (current_uid().val < 10000)
 		goto skip_destroy;
 
+	// 4.19 selinuxfs inode numbers (enum sel_inos): context/access are
+	// covered below; create/relabel/user/member share transaction_ops
+	// and are covered by the same destroy check; every other inode
+	// falls through untouched. validate_trans has its own fops
+	// (sel_transition_ops) and is handled by its own hijack.
 #define SEL_CONTEXT 5
 #define SEL_ACCESS 6
+#define SEL_CREATE 7
+#define SEL_RELABEL 8
+#define SEL_USER 9
+#define SEL_MEMBER 11
 	ino_t ino = file_inode(file)->i_ino;
-	if (ino != SEL_CONTEXT && ino != SEL_ACCESS)
+	if (ino != SEL_CONTEXT && ino != SEL_ACCESS && ino != SEL_CREATE &&
+	    ino != SEL_RELABEL && ino != SEL_USER && ino != SEL_MEMBER)
 		goto skip_destroy;
 
 	// two cachelines
@@ -175,6 +202,62 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 
 skip_destroy:
 	return selinux_transaction_write_fn(file, buf, size, pos);
+}
+
+// sel_write_validatetrans hijack: /sys/fs/selinux/validatetrans has its
+// own fops (sel_transition_ops), separate from transaction_ops, so it
+// needs this dedicated wrapper. On a tracked-context match the request
+// is pointed at the (zeroed) stack top, which the original rejects as
+// an unparsable transition query -- same fail-closed shape as the
+// transaction destroy above.
+static ssize_t (*sel_write_validatetrans_fn)(struct file *file, const char __user *buf, size_t count, loff_t *ppos) __read_mostly = nullptr;
+static __nocfi ssize_t ksu_sel_write_validatetrans(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
+{
+	if (likely(ksu_selinux_hide_enabled) &&
+	    ksu_is_seccomp_enabled() &&
+	    current_uid().val >= 10000 &&
+	    ksu_validatetrans_should_destroy(buf, count)) {
+		pr_info("selinux_hide: validatetrans: destroy tracked context query\n");
+		buf = (const char __user *)current->mm->start_stack;
+	}
+
+	return sel_write_validatetrans_fn(file, buf, count, ppos);
+}
+
+static void ksu_init_hook_validatetrans_write()
+{
+	struct path path;
+	const char *selinux_validatetrans = "/sys/fs/selinux/validatetrans";
+
+	int error = kern_path(selinux_validatetrans, LOOKUP_FOLLOW, &path);
+	if (error) {
+		pr_info("selinux_hide: kern_path err: %d\n", error);
+		return;
+	}
+
+	pr_info("selinux_hide: kern_path %s ok!\n", selinux_validatetrans);
+
+	if (!path.dentry)
+		goto bail_out;
+
+	if (!d_inode(path.dentry))
+		goto bail_out;
+
+	struct file_operations *fops = (struct file_operations *)d_inode(path.dentry)->i_fop;
+	if (!fops)
+		goto bail_out;
+
+	if (!fops->write)
+		goto bail_out;
+
+	pr_info("selinux_hide: found sel_transition_ops->write at 0x%lx \n", (uintptr_t)fops->write);
+	sel_write_validatetrans_fn = fops->write;
+
+	int ret = patch_ro_slot((uintptr_t)&fops->write, (uintptr_t)ksu_sel_write_validatetrans);
+	pr_info("selinux_hide: sel_transition_ops->write hijack ret: %d\n", ret);
+
+bail_out:
+	path_put(&path);
 }
 
 static void ksu_init_hook_transaction_ops_write()
@@ -376,6 +459,12 @@ init_hooks:; // apply_kernelsu_rules_fn
 	const char *ksu_file_args[] = { KERNEL_SU_FILE, NULL };
 	ksu_add_shit_to_list(KSU_SEPOLICY_CMD_TYPE, ksu_file_args);
 
+	// Audit completion 2026-12-28: seed the "su" type too. Without it a
+	// context query for u:r:su:s0 passed the destroy check untouched on
+	// a clean boot until/unless a later policy command created it.
+	const char *su_domain_args[] = { "su", NULL };
+	ksu_add_shit_to_list(KSU_SEPOLICY_CMD_TYPE, su_domain_args);
+
 	const char *init_adb_args[] = { "init", "adb_data_file", NULL };
 	ksu_add_shit_to_list(KSU_SEPOLICY_CMD_NORMAL_PERM, init_adb_args);
 
@@ -397,7 +486,15 @@ try_again:
 
 page_ok:
 #ifdef CONFIG_KSU_SUSFS
-	// the kernel patch serves fake_status itself, no fops hijack needed
+	// The SUSFS kernel patch serves fake_status itself in selinuxfs.c, so
+	// no fops hijack is needed for /sys/fs/selinux/status. BUT the patch
+	// only extern-declares my_write_context()/my_write_access() (takeover
+	// model) and this SukiSU tree does not define them, so its
+	// handle_sel_write_context/access refs were removed at merge time.
+	// Without the hijack below, context/access queries from app UIDs
+	// would get truthful answers while status is spoofed. The
+	// transaction fops hijack covers exactly those two nodes, so it
+	// must run in SUSFS builds too (Apollo SELinux audit 2026-12-28).
 	initialize_fake_status();
 	if (fake_status) {
 		if (ksu_fake_status_init_pending())
@@ -407,9 +504,12 @@ page_ok:
 	} else {
 		pr_warn("selinux_hide: fake status not ready, SUSFS status spoof disabled\n");
 	}
+	ksu_init_hook_transaction_ops_write();
+	ksu_init_hook_validatetrans_write();
 #else
 	ksu_init_hook_sel_handle_status_ops_open();
 	ksu_init_hook_transaction_ops_write();
+	ksu_init_hook_validatetrans_write();
 #endif
 
 	// selinux_setprocattr hook init is on lsm.
@@ -480,4 +580,3 @@ void __exit ksu_selinux_hide_exit()
 #endif
 	ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
 }
-

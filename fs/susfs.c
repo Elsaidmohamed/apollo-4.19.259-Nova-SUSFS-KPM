@@ -1602,7 +1602,12 @@ bool susfs_is_priority_uid_filtered(uid_t uid) {
 }
 
 /* susfs avc log spoofing */
-DEFINE_STATIC_KEY_FALSE(susfs_is_avc_log_spoofing_enabled);
+// Audit completion 2026-12-28: start enabled. The key is only consulted
+// in avc_dump_query() when tsid/ssid equals susfs_ksu_sid, and the
+// userspace toggle (susfs_set_avc_log_spoofing via supercall) can still
+// disable it at runtime. Starting disabled left the whole SUSFS-side
+// AVC spoof inert unless userspace remembered to enable it.
+DEFINE_STATIC_KEY_TRUE(susfs_is_avc_log_spoofing_enabled);
 
 void susfs_set_avc_log_spoofing(void __user **user_info) {
 	struct st_susfs_avc_log_spoofing info = {0};
@@ -1946,4 +1951,3 @@ void susfs_init(void) {\
 
 /* No module exit is needed becuase it should never be a loadable kernel module */
 //void __init susfs_exit(void)
-
