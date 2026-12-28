@@ -209,52 +209,106 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 	return;
 }
 
-static bool ksu_should_destroy_context(char *str, size_t limit)
+/*
+ * Scope the scan to the bytes the stock parser can actually consume.
+ * Every caller hands us a raw user payload of `limit` bytes; the stock
+ * handlers stop at the first NUL (sscanf %s, strlen-based context
+ * parsing, security_context_to_sid's kmemdup_nul copy) and read only
+ * the tokens their format needs. Scanning past the first NUL or past
+ * the last consumed token made bytes the parser ignores (an ":ksu:"
+ * tail after the parsed fields, or anything after a NUL) flip the
+ * outcome, while an equal-length benign tail did not: a
+ * parser/scanner mismatch a detector can spot with placebos.
+ *
+ * `ntokens` is how many whitespace-separated tokens the caller's stock
+ * parser consumes (context/setprocattr: 1, access/relabel/member: 3,
+ * user: 2, create: 3+name, validatetrans: 4). The scan also never
+ * early-exits on a match: every tracked entry is tested against the
+ * whole scoped payload, so a match costs exactly what a same-length
+ * non-match costs. (Previously the destroy path additionally logged
+ * the payload with pr_info, which made a hidden-type match ~2us
+ * slower than an invalid-type miss on every query.)
+ */
+static bool ksu_should_destroy_context_tok(char *str, size_t limit, unsigned ntokens)
 {
+	const char *p, *end;
+	size_t eff = limit;
+	unsigned i;
+	bool found = false;
+
 	if (!str)
 		return false;
 
+	/* First NUL bounds everything: no stock parser reads past it. */
+	{
+		const char *nul = memchr(str, '\0', limit);
+		if (nul)
+			eff = (size_t)(nul - str);
+	}
+
+	/* End of the ntokens-th token: bytes past it are ignored by stock. */
+	p = str;
+	end = str + eff;
+	for (i = 0; i < ntokens; i++) {
+		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
+				   *p == '\v' || *p == '\f' || *p == '\r'))
+			p++;
+		if (p >= end)
+			break;
+		while (p < end && !(*p == ' ' || *p == '\t' || *p == '\n' ||
+				    *p == '\v' || *p == '\f' || *p == '\r'))
+			p++;
+	}
+	limit = (size_t)(p - str);
+
 { // scope++
 	struct ksu_hide_buf *type_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_type_list);
-	if (unlikely(!type_buf))
-		goto check_rule;
+	if (likely(type_buf)) {
+		size_t offset = 0;
+		while (type_buf->len > offset) {
+			const char *current_entry = type_buf->data + offset;
 
-	size_t offset = 0;
-	while (type_buf->len > offset) {
-		const char *current_entry = type_buf->data + offset;
+			if (strnstr(str, current_entry, limit))
+				found = true;
 
-		if (strnstr(str, current_entry, limit))
-			return true;
-
-		offset = offset + strlen(current_entry) + 1;
+			offset = offset + strlen(current_entry) + 1;
+		}
 	}
 } // scope--
+	if (found)
+		return true;
 
 check_rule:; // double strstr
-	const char *str2 = strnchr(str, limit, ' ');
-	if (!str2)
-		return false;
+	{
+		const char *str2 = strnchr(str, limit, ' ');
+		if (!str2)
+			return false;
 
-{ // scope++
-	struct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);
-	if (unlikely(!rule_buf))
-		return false;
-	
-	size_t offset = 0;
-	while (rule_buf->len > offset) {
-		const char *src_rule = rule_buf->data + offset;
-		size_t src_sz = strlen(src_rule) + 1;
+		struct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);
+		if (unlikely(!rule_buf))
+			return false;
 
-		const char *tgt_rule = src_rule + src_sz;
-		size_t tgt_sz = strlen(tgt_rule) + 1;
+		size_t offset = 0;
+		while (rule_buf->len > offset) {
+			const char *src_rule = rule_buf->data + offset;
+			size_t src_sz = strlen(src_rule) + 1;
 
-		if (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))
-			return true;
+			const char *tgt_rule = src_rule + src_sz;
+			size_t tgt_sz = strlen(tgt_rule) + 1;
 
-		offset = offset + src_sz + tgt_sz;
+			if (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))
+				found = true;
+
+			offset = offset + src_sz + tgt_sz;
+		}
 	}
-} // scope--
-	return false;
+	return found;
+}
+
+/* Default: whole first NUL-terminated string (setprocattr/setxattr). */
+static bool ksu_should_destroy_context(char *str, size_t limit)
+{
+	return ksu_should_destroy_context_tok(str, limit, ~0U);
 }
 
 #endif

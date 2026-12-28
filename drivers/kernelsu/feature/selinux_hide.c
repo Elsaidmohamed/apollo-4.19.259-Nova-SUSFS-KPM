@@ -64,7 +64,6 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 	if (!ksu_should_destroy_context(str, size))
 		return 0;
 	
-	pr_info("selinux_hide: setprocattr: destroy: %.*s\n", size, str);
 	str[1] = ';';
 
 	return 0;
@@ -114,7 +113,6 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 	}
 #endif
 	// destroy
-	pr_info("selinux_hide: inode_setxattr: destroy: %.*s\n", size, str);
 	str[1] = ';';
 
 	return 0;
@@ -136,7 +134,7 @@ static bool ksu_validatetrans_should_destroy(const char __user *buf, size_t size
 		return false;
 
 	kbuf[len] = '\0';
-	return ksu_should_destroy_context(kbuf, len);
+	return ksu_should_destroy_context_tok(kbuf, len, 4);
 }
 
 static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
@@ -174,9 +172,20 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 		goto skip_destroy;
 
 	kbuf[len] = '\0';
-	if (ksu_should_destroy_context(kbuf, len)) {
-		pr_info("selinux_hide: selinux_transaction_write: destroy: %s \n", kbuf);
-		buf = (const char __user *)current->mm->start_stack;
+	{
+		/* Tokens each stock handler consumes: context 1, access 3,
+		 * create 3+name, relabel 3, user 2, member 3. Bytes past the
+		 * last consumed token are ignored by stock and must not flip
+		 * the destroy decision (parser/scanner mismatch). */
+		unsigned ntokens = 1;
+		switch (ino) {
+		case SEL_ACCESS: case SEL_RELABEL: case SEL_MEMBER: ntokens = 3; break;
+		case SEL_CREATE: ntokens = 4; break;
+		case SEL_USER: ntokens = 2; break;
+		default: break;
+		}
+		if (ksu_should_destroy_context_tok(kbuf, len, ntokens))
+			buf = (const char __user *)current->mm->start_stack;
 	}
 
 	ssize_t ret = selinux_transaction_write_fn(file, buf, size, pos);
@@ -217,7 +226,6 @@ static __nocfi ssize_t ksu_sel_write_validatetrans(struct file *file, const char
 	    ksu_is_seccomp_enabled() &&
 	    current_uid().val >= 10000 &&
 	    ksu_validatetrans_should_destroy(buf, count)) {
-		pr_info("selinux_hide: validatetrans: destroy tracked context query\n");
 		buf = (const char __user *)current->mm->start_stack;
 	}
 
