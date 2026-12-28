@@ -51,7 +51,7 @@
 #endif
 
 KPM_NAME("kpm_hide");
-KPM_VERSION("1.1.0");
+KPM_VERSION("1.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Elsaidmohamed");
 KPM_DESCRIPTION("Comprehensive root/Zygisk hiding for unprivileged apps (additive layer over SUSFS).");
@@ -73,6 +73,11 @@ static int hide_copy_from_user(void *to, const void __user *from, int n)
 
 typedef bool (*is_allow_uid_t)(unsigned int uid);
 static is_allow_uid_t kf_is_allow_uid;
+
+/* Resolved via symbol_lookup_name (KP export), NOT via the
+ * kallsyms_lookup_name function pointer: HMA++ (working reference)
+ * never imports kallsyms_lookup_name directly. */
+extern unsigned long symbol_lookup_name(const char *name);
 
 static int hide_uid_gate(void)
 {
@@ -350,11 +355,11 @@ static void after_uname(hook_fargs4_t *args, void *udata)
         if (hide_copy_from_user(field, up + off, (int)sizeof(field) - 1) != 0)
             continue;
         field[sizeof(field) - 1] = '\0';
-        if (strstr(field, "test-keys") != NULL ||
-            strstr(field, "test_keys") != NULL) {
+        if (kf_strstr(field, "test-keys") != NULL ||
+            kf_strstr(field, "test_keys") != NULL) {
             /* zero the field in user memory */
             char zero[65];
-            memset(zero, 0, sizeof(zero));
+            kf_memset(zero, 0, sizeof(zero));
             compat_copy_to_user(up + off, zero, sizeof(zero));
         }
     }
@@ -368,39 +373,41 @@ static long hide_init(const char *args, const char *event, void *__user reserved
     (void)event;
     (void)reserved;
 
-    kf_copy_from_user = (copy_from_user_fn)kallsyms_lookup_name("__arch_copy_from_user");
-    if (!kf_copy_from_user)
-        kf_copy_from_user = (copy_from_user_fn)kallsyms_lookup_name("__arch_copy_from_user");
-    kf_is_allow_uid = (is_allow_uid_t)kallsyms_lookup_name("__ksu_is_allow_uid");
+    /* Resolve kernel helpers through symbol_lookup_name only.
+     * Failures here must NOT abort init: hooks still install. */
+    kf_copy_from_user = (copy_from_user_fn)symbol_lookup_name("__arch_copy_from_user");
+    kf_is_allow_uid = (is_allow_uid_t)symbol_lookup_name("__ksu_is_allow_uid");
     pr_info("kpm_hide init, allow_uid=%llx\n", (uint64_t)kf_is_allow_uid);
 
-    err = fp_hook_syscalln(__NR_openat, 4, before_openat, NULL, NULL);
+    /* Use hook_syscalln/unhook_syscalln exactly like the working
+     * reference HMA++: dispatcher-aware, falls back internally. */
+    err = hook_syscalln(__NR_openat, 4, before_openat, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
+    err = hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_newfstatat, 4, before_newfstatat, NULL, NULL);
+    err = hook_syscalln(__NR_newfstatat, 4, before_newfstatat, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_readlinkat, 3, before_readlinkat, NULL, NULL);
+    err = hook_syscalln(__NR_readlinkat, 3, before_readlinkat, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_execve, 3, before_execve, NULL, NULL);
+    err = hook_syscalln(__NR_execve, 3, before_execve, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_getxattr, 4, before_xattr, NULL, NULL);
+    err = hook_syscalln(__NR_getxattr, 4, before_xattr, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_listxattr, 3, before_xattr, NULL, NULL);
+    err = hook_syscalln(__NR_listxattr, 3, before_xattr, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_getdents64, 3, NULL, after_getdents64, NULL);
+    err = hook_syscalln(__NR_getdents64, 3, NULL, after_getdents64, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_process_vm_readv, 6, before_process_vm_readv, NULL, NULL);
+    err = hook_syscalln(__NR_process_vm_readv, 6, before_process_vm_readv, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_ptrace, 4, before_ptrace, NULL, NULL);
+    err = hook_syscalln(__NR_ptrace, 4, before_ptrace, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_init_module, 3, before_module_op, NULL, NULL);
+    err = hook_syscalln(__NR_init_module, 3, before_module_op, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_finit_module, 3, before_module_op, NULL, NULL);
+    err = hook_syscalln(__NR_finit_module, 3, before_module_op, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_delete_module, 2, before_module_op, NULL, NULL);
+    err = hook_syscalln(__NR_delete_module, 2, before_module_op, NULL, NULL);
     if (!err) hooked++;
-    err = fp_hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
+    err = hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
     if (!err) hooked++;
 
     pr_info("kpm_hide: %d syscall hooks installed\n", hooked);
@@ -420,20 +427,20 @@ static long hide_ctl0(const char *args, char *__user out_msg, int outlen)
 static long hide_exit(void *__user reserved)
 {
     (void)reserved;
-    fp_unhook_syscalln(__NR_openat, before_openat, NULL);
-    fp_unhook_syscalln(__NR_faccessat, before_faccessat, NULL);
-    fp_unhook_syscalln(__NR_newfstatat, before_newfstatat, NULL);
-    fp_unhook_syscalln(__NR_readlinkat, before_readlinkat, NULL);
-    fp_unhook_syscalln(__NR_execve, before_execve, NULL);
-    fp_unhook_syscalln(__NR_getxattr, before_xattr, NULL);
-    fp_unhook_syscalln(__NR_listxattr, before_xattr, NULL);
-    fp_unhook_syscalln(__NR_getdents64, NULL, after_getdents64);
-    fp_unhook_syscalln(__NR_process_vm_readv, before_process_vm_readv, NULL);
-    fp_unhook_syscalln(__NR_ptrace, before_ptrace, NULL);
-    fp_unhook_syscalln(__NR_init_module, before_module_op, NULL);
-    fp_unhook_syscalln(__NR_finit_module, before_module_op, NULL);
-    fp_unhook_syscalln(__NR_delete_module, before_module_op, NULL);
-    fp_unhook_syscalln(__NR_uname, NULL, after_uname);
+    unhook_syscalln(__NR_openat, before_openat, NULL);
+    unhook_syscalln(__NR_faccessat, before_faccessat, NULL);
+    unhook_syscalln(__NR_newfstatat, before_newfstatat, NULL);
+    unhook_syscalln(__NR_readlinkat, before_readlinkat, NULL);
+    unhook_syscalln(__NR_execve, before_execve, NULL);
+    unhook_syscalln(__NR_getxattr, before_xattr, NULL);
+    unhook_syscalln(__NR_listxattr, before_xattr, NULL);
+    unhook_syscalln(__NR_getdents64, NULL, after_getdents64);
+    unhook_syscalln(__NR_process_vm_readv, before_process_vm_readv, NULL);
+    unhook_syscalln(__NR_ptrace, before_ptrace, NULL);
+    unhook_syscalln(__NR_init_module, before_module_op, NULL);
+    unhook_syscalln(__NR_finit_module, before_module_op, NULL);
+    unhook_syscalln(__NR_delete_module, before_module_op, NULL);
+    unhook_syscalln(__NR_uname, NULL, after_uname);
     pr_info("kpm_hide exit\n");
     return 0;
 }

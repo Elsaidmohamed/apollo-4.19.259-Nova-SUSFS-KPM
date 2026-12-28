@@ -15,7 +15,10 @@ INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include l
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
 # Same flags as kpimg build (kernel/Makefile): bare-metal, no stack protector/PIC.
+# -fno-asynchronous-unwind-tables -fno-unwind-tables: match working HMA++ reference
+# (no .eh_frame / .rela.eh_frame / R_AARCH64_PREL32 in the shipped .kpm).
 CFLAGS := -Wall -fno-common -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
+          -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -mcmodel=small -std=gnu11 -nostdinc -mgeneral-regs-only -ffixed-x18 \
           -DANDROID -O2
 
