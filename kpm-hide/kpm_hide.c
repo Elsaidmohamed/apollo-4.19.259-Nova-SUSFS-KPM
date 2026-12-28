@@ -51,7 +51,7 @@
 #endif
 
 KPM_NAME("kpm_hide");
-KPM_VERSION("1.2.1");
+KPM_VERSION("1.3.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Elsaidmohamed");
 KPM_DESCRIPTION("Comprehensive root/Zygisk hiding for unprivileged apps (additive layer over SUSFS).");
@@ -61,6 +61,18 @@ KPM_DESCRIPTION("Comprehensive root/Zygisk hiding for unprivileged apps (additiv
 #define HIDE_ENOENT 2
 #define HIDE_ENODATA 61
 #define HIDE_EPERM 1
+#define HIDE_EINVAL 22
+
+/* Native Root probes (Duck Detector style):
+ * - KernelSU/SukiSU legacy prctl probe: prctl(option=0xDEADBEEF, cmd, ...)
+ * - ksu_driver install probe: reboot(0xDEADBEEF, 0xCAFEBABE, cmd, arg)
+ *   and SUSFS variant reboot(0xDEADBEEF, SUSFS_MAGIC, cmd, arg).
+ * - ksu_driver fd ioctl probes: KSU_IOCTL_* all use _IOC('K', nr).
+ * Apps must see these as if the root driver were absent. */
+#define KSU_PRCTL_MAGIC 0xDEADBEEFUL
+#define KSU_REBOOT_MAGIC1 0xDEADBEEF
+#define KSU_REBOOT_MAGIC2 0xCAFEBABE
+#define SUSFS_REBOOT_MAGIC 0x53555346 /* 'SUSF' */
 
 typedef unsigned long (*copy_from_user_fn)(void *to, const void __user *from, unsigned long n);
 static copy_from_user_fn kf_copy_from_user;
@@ -129,6 +141,16 @@ static const char *const hide_paths[] = {
     "/data/adb/nyazygisk", "/dev/nyazygisk",
     "/data/system/cn.geektang.privacyspace.vgysaBdCkiqP8hlEl8zH",
     "/data/data/com.parallelc.micts", "/data/data/com.omarea.vtools",
+    /* Native Root runtime residue: /data/local/tmp metadata drift,
+     * root-manager staging files, ksud/magisk leftovers. */
+    "/data/local/tmp/.magisk", "/data/local/tmp/magisk",
+    "/data/local/tmp/ksu", "/data/local/tmp/sukisu",
+    "/data/local/tmp/ksud", "/data/local/tmp/zygisk",
+    "/data/local/tmp/.zn", "/data/local/tmp/lspatch",
+    "/data/local/tmp/tricky_store", "/data/local/tmp/busybox",
+    "/data/adb/ksu", "/data/adb/sukisu",
+    "/proc/self/maps", "/proc/self/smaps",
+    "/dev/ksu", "/dev/ksu_driver", "/dev/.ksu",
     NULL,
 };
 
@@ -147,6 +169,9 @@ static const char *const hide_names[] = {
     "nyazygisk", "nya_zygisk", "nyazygiskd",
     "cn.geektang.privacyspace.vgysaBdCkiqP8hlEl8zH",
     "com.parallelc.micts", "com.omarea.vtools",
+    /* Native Root: root-process / manager residue names in listings */
+    "ksu_driver", "ksud64", "magiskd64", "zygiskd64",
+    ".magisk", ".sukisu", ".ksu",
     "modules_update", "modules_update.img", "post-fs-data.d", "service.d",
     NULL,
 };
@@ -270,6 +295,149 @@ static void before_ptrace(hook_fargs4_t *args, void *udata)
         request == 7 || request == 16) {
         args->skip_origin = 1;
         args->ret = (uint64_t)(long)-HIDE_EPERM;
+    }
+}
+
+/* --- Native Root: driver-interface probes --- */
+static void before_prctl(hook_fargs4_t *args, void *udata)
+{
+    (void)udata;
+    if (!hide_uid_gate())
+        return;
+    /* arg0 = prctl option; KernelSU probe uses 0xDEADBEEF as option. */
+    if ((unsigned long)syscall_argn(args, 0) == KSU_PRCTL_MAGIC) {
+        args->skip_origin = 1;
+        args->ret = (uint64_t)(long)-HIDE_EINVAL;
+    }
+}
+
+static void before_reboot_probe(hook_fargs4_t *args, void *udata)
+{
+    (void)udata;
+    if (!hide_uid_gate())
+        return;
+    /* arg0 = magic1, arg1 = magic2: ksu_driver install / SUSFS channel.
+     * Never let an app reach it; a stock kernel would reject the magic. */
+    if ((int)syscall_argn(args, 0) == KSU_REBOOT_MAGIC1 &&
+        ((int)syscall_argn(args, 1) == KSU_REBOOT_MAGIC2 ||
+         (int)syscall_argn(args, 1) == (int)SUSFS_REBOOT_MAGIC)) {
+        args->skip_origin = 1;
+        args->ret = (uint64_t)(long)-HIDE_EINVAL;
+    }
+}
+
+static void before_ioctl_ksu(hook_fargs4_t *args, void *udata)
+{
+    unsigned long req;
+    (void)udata;
+    if (!hide_uid_gate())
+        return;
+    /* arg1 = request; KSU ioctls are _IOC(dir,'K',nr,size):
+     * bits 8..15 hold the type 'K' (0x4B). */
+    req = (unsigned long)syscall_argn(args, 1);
+    if (((req >> 8) & 0xffUL) == 0x4BUL) {
+        args->skip_origin = 1;
+        args->ret = (uint64_t)(long)-HIDE_EINVAL;
+    }
+}
+
+/* Scrub root strings from a user buffer read() chunk (proc/cgroup/maps).
+ * Replaces matches with 'x' bytes of equal length so offsets/lengths
+ * stay valid; only runs on chunks that contain a known marker. */
+static const char *const scrub_words[] = {
+    "magisk", "zygisk", "kernelsu", "sukisu", "ksud",
+    "riru", "lsposed", "shamiko", "nyazygisk",
+    "cn.geektang.privacyspace", "com.topjohnwu.magisk",
+    "com.sukisu.nova", "me.weishu.kernelsu",
+    NULL,
+};
+
+static int buf_contains(const char *buf, long len, const char *word)
+{
+    long wl = 0;
+    long i;
+    while (word[wl])
+        wl++;
+    if (wl <= 0 || len < wl)
+        return 0;
+    for (i = 0; i + wl <= len; i++) {
+        long j;
+        for (j = 0; j < wl; j++) {
+            if (buf[i + j] != word[j])
+                break;
+        }
+        if (j == wl)
+            return 1;
+    }
+    return 0;
+}
+
+static void scrub_buf(char *buf, long len)
+{
+    int w;
+    for (w = 0; scrub_words[w]; w++) {
+        const char *word = scrub_words[w];
+        long wl = 0;
+        long i;
+        while (word[wl])
+            wl++;
+        for (i = 0; i + wl <= len; i++) {
+            long j;
+            for (j = 0; j < wl; j++) {
+                if (buf[i + j] != word[j])
+                    break;
+            }
+            if (j == wl) {
+                for (j = 0; j < wl; j++)
+                    buf[i + j] = 'x';
+            }
+        }
+    }
+}
+
+static int chunk_has_marker(const char *buf, long len)
+{
+    int w;
+    for (w = 0; scrub_words[w]; w++) {
+        if (buf_contains(buf, len, scrub_words[w]))
+            return 1;
+    }
+    return 0;
+}
+
+/* read/pread64 after-hook: scrub root strings (cgroup leakage,
+ * proc status/cgroup/maps self-process IOC, kernel-string leaks).
+ * Bounded to 4KB chunks; longer reads pass through untouched chunks. */
+static void after_read_scrub(hook_fargs4_t *args, void *udata)
+{
+    long nread;
+    char __user *ubuf;
+    unsigned long count;
+    long done;
+    (void)udata;
+    if (!hide_uid_gate())
+        return;
+    nread = (long)args->ret;
+    if (nread <= 0)
+        return;
+    ubuf = (char __user *)(uintptr_t)syscall_argn(args, 1);
+    count = (unsigned long)syscall_argn(args, 2);
+    if (!ubuf || count == 0 || (unsigned long)nread > count)
+        return;
+    done = 0;
+    while (done < nread) {
+        char chunk[4096];
+        long want = nread - done;
+        if (want > (long)sizeof(chunk))
+            want = (long)sizeof(chunk);
+        if (hide_copy_from_user(chunk, ubuf + done, (int)want) != 0)
+            return;
+        if (chunk_has_marker(chunk, want)) {
+            scrub_buf(chunk, want);
+            if (compat_copy_to_user(ubuf + done, chunk, (unsigned long)want) != 0)
+                return;
+        }
+        done += want;
     }
 }
 
@@ -411,6 +579,17 @@ static long hide_init(const char *args, const char *event, void *__user reserved
     if (!err) hooked++;
     err = hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
     if (!err) hooked++;
+    /* Native Root driver probes */
+    err = hook_syscalln(__NR_prctl, 5, before_prctl, NULL, NULL);
+    if (!err) hooked++;
+    err = hook_syscalln(__NR_reboot, 4, before_reboot_probe, NULL, NULL);
+    if (!err) hooked++;
+    err = hook_syscalln(__NR_ioctl, 3, before_ioctl_ksu, NULL, NULL);
+    if (!err) hooked++;
+    err = hook_syscalln(__NR_read, 3, NULL, after_read_scrub, NULL);
+    if (!err) hooked++;
+    err = hook_syscalln(__NR_pread64, 4, NULL, after_read_scrub, NULL);
+    if (!err) hooked++;
 
     pr_info("kpm_hide: %d syscall hooks installed\n", hooked);
     return 0;
@@ -443,6 +622,11 @@ static long hide_exit(void *__user reserved)
     unhook_syscalln(__NR_finit_module, before_module_op, NULL);
     unhook_syscalln(__NR_delete_module, before_module_op, NULL);
     unhook_syscalln(__NR_uname, NULL, after_uname);
+    unhook_syscalln(__NR_prctl, before_prctl, NULL);
+    unhook_syscalln(__NR_reboot, before_reboot_probe, NULL);
+    unhook_syscalln(__NR_ioctl, before_ioctl_ksu, NULL);
+    unhook_syscalln(__NR_read, NULL, after_read_scrub);
+    unhook_syscalln(__NR_pread64, NULL, after_read_scrub);
     pr_info("kpm_hide exit\n");
     return 0;
 }
