@@ -15,7 +15,7 @@ INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include l
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
 # Same flags as kpimg build (kernel/Makefile): bare-metal, no stack protector/PIC.
-CFLAGS := -Wall -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
+CFLAGS := -Wall -fno-common -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
           -mcmodel=small -std=gnu11 -nostdinc -mgeneral-regs-only -ffixed-x18 \
           -DANDROID -O2
 
