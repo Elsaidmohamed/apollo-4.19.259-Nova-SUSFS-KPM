@@ -120,6 +120,8 @@ static const char *const hide_paths[] = {
     "/data/adb/sukisu_ultra", "/data/local/sukisu",
     "/data/adb/ksu.db", "/data/adb/sukisu.db", "/data/adb/magisk.db",
     "/data/adb/magisk.img", "/data/adb/magisk",
+    "/data/system/nyazygisk", "/data/system/zygisk",
+    "/data/adb/nyazygisk", "/dev/nyazygisk",
     NULL,
 };
 
@@ -135,6 +137,7 @@ static const char *const hide_names[] = {
     "lspd", "lsposed", "lspatch", "XposedBridge.jar",
     "tricky_store", "playintegrityfix", "keybox.xml",
     "nbzygisk", "zygisk_next", "zygisknext",
+    "nyazygisk", "nya_zygisk", "nyazygiskd",
     "modules_update", "modules_update.img", "post-fs-data.d", "service.d",
     NULL,
 };
