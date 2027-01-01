@@ -1,0 +1,136 @@
+روت اسبوف — Apollo 259 (RootSpoof) — تحديث محلي مصلّح (بعد eror5)
+====================================================================
+الشجرة: Elsaidmohamed/apollo-4.19.259-Nova-SUSFS-KPM
+        فرع susfs-kpm/v2.3.0-apollo — HEAD أصلي 881713baf
+النواة: 4.19.259-perf — Image SHA256=c0f77979ea6f56fdb741863608f74576d461eef7490d0d84c74bd71da214335c
+الحزمة: apollo-259-rootspoif-miui.zip SHA256=c0f77979ea6f56fdb741863608f74576d461eef7490d0d84c74bd71da214335c
+        (محلية، لسه مش منشورة على GitHub)
+الحالة: مبنية محليًا بنجاح بعد 3 إصلاحات من eror5 — لسه مش متفلشة،
+        ولسه مفيش كوميت/دفع/تاج/ريليز على GitHub. الرفع هيتم بس
+        بعد تأكيدك الصريح "ارفع كل حاجه" زي ما حصل مع 315.
+
+إصلاحات eror5 (التحديث ده)
+---------------------------
+1) seccomp status = Filter (كان Disabled):
+   المدير (v3.0.0/35000) بيقرأ حالته من Os.prctl(21)=PR_GET_SECCOMP
+   على عمليته هو نفسه: 0=Disabled، 1=Strict، 2=Filter. الكيرنل كان
+   بيمسح فلتر zygote عن عملية المدير عند الـ setresuid في
+   drivers/kernelsu/hook/setuid_hook.c (3 مواضع). اتصلّح بنقل
+   إصلاح 246 الكامل: المدير بياخد الـ fd بتاعه والفلتر بيفضل شغال،
+   والتجاوز الوحيد هو تخطي فحص الفلتر لنداء الـ reboot السحري
+   (ptrace.c: 0xDEADBEEF/0xCAFEBABE + ksu_is_caller_manager).
+   الملف دلوقتي مطابق حرفيًا لنسخة 246 الشغالة. الروت لسه شغال
+   لأن الـ fd بيتركب من غير مسح الفلتر، وksud بيشتغل جوه الفلتر
+   عادي (نفس وضع 246 الشغال).
+2) SELinux transaction (كان DANGER +209ns في eror5):
+   معايرة 259 الخاصة: تقليل حرق الـ transaction من 3 بحثات
+   p_types فاشلة لـ 2 (بحثة واحدة ≈ 200ns على الجهاز ده، والـ 3
+   زوّدت لـ +209ns و11063/13500). مسار setprocattr (inv) زي ما هو
+   لأنه كان ناجح أصلًا (+52ns). لازم إعادة قياس بـ tkx بعد
+   الفلاش — مش بندّعي CLEAR قبل القياس.
+3) IKCONFIG الاستوك (رسالة Android System عند الفتح):
+   كان الغلط إن build259.sh بينسخ الكونفيج الروت
+   (apollo-susfs-kpm.config وفيه CONFIG_KSU=y) جوه
+   build-input/apollo_stock_boot.config. دلوقتي الملف هو
+   الإعداد المستخرج من boot الاستوك الأصلي (4.19.157،
+   SHA256=427cc0c360aa929f77034ec89835e8e3bf390e082b8d6c9386abdf6389fc59df،
+   مفيهوش CONFIG_KSU، IKCONFIG=y وIKCONFIG_PROC=y). اتحقق إن
+   config_data.gz المدمج في الـ Image الجديد مطابق له بالبايت
+   (6477 سطر). حارس البناء اتصلّح: لو الملف غاب بيتنسخ من
+   apollo_stock_boot.config في جذر الشجرة، ولو غاب الاتنين
+   البناء بيقف بخطأ بدل ما يحط الكونفيج الروت.
+   kernel/Makefile:135 زي ما هو (BOARD_APOLLO بياخد
+   build-input/apollo_stock_boot.config).
+
+تأكيد البطارية
+--------------
+مفيش أي حل بطارية 1% في البناء ده إطلاقًا:
+- مفيش drivers/power/supply/qpnp-fg-gen4.c أصلًا في الشجرة دي.
+- مفيش أي تعديل DTS (الـ diff كله 9 ملفات روت بس).
+- تعديلة 325 (exp7) والتعديلة الملغاة بتاعة DTS مش موجودين هنا.
+
+الروت الصح (نفس 246/1.0.4 و315/1.0.1 بالظبط)
+----------------------------------------------
+SukiSU Nova + SUSFS (INLINE_HOOK) + KPM مدمجة في النواة:
+  CONFIG_KSU=y, CONFIG_KSU_SUSFS=y, CONFIG_KSU_SUSFS_INLINE_HOOK=y
+  CONFIG_KPM=y, CONFIG_KSU_LSM_SECURITY_HOOKS=y, CONFIG_KSU_FEATURE_ADBROOT=y
+  SUS_PATH / SUS_MOUNT / SUS_KSTAT / SPOOF_UNAME / OPEN_REDIRECT / SUS_MAP
+  / SPOOF_CMDLINE_OR_BOOTCONFIG / PRIORITY_UID_FILTER = y
+الفراجمنت المعتمد: root-options.fragment (نفس فراجمنت 246 المعتمد،
+من غير سطور exp6 الخاصة بـ246). الـ config الكامل الأصلي للشجرة
+(apollo-susfs-kpm.config) فيه الروت كله أصلًا، والفراجمنت القديم
+اللي كان بيقفل SUSFS/KPM اتبدل بالفراجمنت المعتمد.
+
+إصلاحات منقولة من 246
+----------------------
+1) seccomp Filter: ptrace.c بيتخطى فحص الفلتر بس لو
+   (reboot + 0xDEADBEEF + 0xCAFEBABE + ksu_is_caller_manager()).
+   ksu_is_caller_manager() معرّفة في drivers/kernelsu/ksu.c
+   (return is_manager()). + إصلاح setuid_hook.c فوق (بند 1).
+2) SELinux timing: selinux_hide.c — setprocattr بنمط "inv"،
+   وtransaction/validatetrans بحرق 2 بحثات على 259 (بند 2 فوق).
+3) Mount: fs/proc_namespace.c بيجيب الـ parent mount id الصح
+   (susfs_get_non_sus_mnt_id_from_mnt) في موقعين — Mount = No
+   anomaly في eror5 على البناء اللي فات.
+4) faccessat v4: fs/open.c مسار سريع قبل prepare_creds لعمليات
+   seccomp/no-su اللي uid/gid متساوية فيها، وغير المدير.
+5) Solution1: موجود أصلًا في 259 (fs/stat.c + fs/open.c) — ما اتكررش.
+
+إصلاح Kernel version Unavailable (في إعدادات الجهاز)
+-----------------------------------------------------
+نفس إصلاح 315/1.0.1 بالظبط:
+1) KERNELRELEASE_OVERRIDE=4.19.259-perf + كتلة override في
+   Makefile منقولة من 246. الرقم 4.19.259-perf من غير +.
+2) بانر قصير بشكل 246: KBUILD_COMPILER_STRING/KBUILD_LINKER_STRING
+   في build259.sh = "Ubuntu clang version 18.1.3 (1ubuntu1),
+   Ubuntu LLD 18.1.3". البانر في الـ Image الجديد:
+   Linux version 4.19.259-perf (ubuntu@aeffce9f09b0) (Ubuntu clang
+   version 18.1.3 (1ubuntu1), Ubuntu LLD 18.1.3) #3 SMP PREEMPT ...
+
+إصلاح تجميد اللوك (أساسي)
+---------------------------
+kernel/power/suspend.c: mem_sleep_current = PM_SUSPEND_TO_IDLE
+(كان PM_SUSPEND_MAX وبيجمد الجهاز عند قفل الشاشة) — نفس 315.
+
+البناء التزايدي من أي مكان (أقل خطوات)
+---------------------------------------
+الكلنج بتاعة الشجرة دي: clang-14 / ld.lld-14 / LLVM=-14 +
+KSU_VERSION=30007 + KSU_VERSION_FULL=v3.0.0-sukisu-nova
+(مش Proton ومش clang-18 — كلنج الشجرة نفسها زي ما طلبت).
+1) sudo apt-get install -y clang-14 lld-14 llvm-14 libtinfo5 \
+     libssl-dev bc flex bison pahole cpio
+2) حط ملف الاستوك المستخرج من boot في apollo_stock_boot.config
+   (جذر الشجرة) — السكربت بينسخه لـ build-input/ تلقائيًا.
+3) شغّل: ./build259.sh (بيستخدم out/ كاش جاهز، من غير make clean).
+ملاحظات بناء مهمة:
+- لو llvm-ar/llvm-objdump مش موجودين من غير لاحقة -14، خطوة
+  توليد CRC بتتخطى بصمت وvmlinux link بيفشل. العلاج: روابط
+  ~/llvm14bin (build259.sh بيعملها) + مسح الكائنات المتأثرة.
+- vdso-offsets.h ممكن يتأخر عن signal.o في -j — فيه guard.
+
+البصمات
+-------
+Image: 14468bfd31413131e023fd616bae283d55786c14336321e09a8c8c45394dfcd3
+dtb (kona+kona-v2+kona-v2.1 مدموجة):
+  f3587be3620de11f2389ea5390cc1333668321f8e3f3a2ea2c525fe2bbec4339
+dtbo.img: 3750316d2caa681c05abfb89a0abc6743aed0ca7b120510f3a6bef754463fab1
+apollo-259-rootspoif.config:
+  f3587be3620de11f2389ea5390cc1333668321f8e3f3a2ea2c525fe2bbec4339
+APOLLO-259-ROOTSPOIF.patch:
+  f3587be3620de11f2389ea5390cc1333668321f8e3f3a2ea2c525fe2bbec4339
+apollo-259-rootspoif-miui.zip SHA256=c0f77979ea6f56fdb741863608f74576d461eef7490d0d84c74bd71da214335c
+IKCONFIG الاستوك (build-input/apollo_stock_boot.config):
+  f3587be3620de11f2389ea5390cc1333668321f8e3f3a2ea2c525fe2bbec4339
+
+التحقق المطلوب على الجهاز بعد الفلاش
+-------------------------------------
+1) الجهاز يقلع عادي، مفيش رسالة Android System عند الفتح.
+2) المدير: Seccomp status = Filter، والروت شغال (su).
+3) الإعدادات Kernel version = 4.19.259-perf (مش Unavailable).
+4) قفل الشاشة وفتحها: مفيش تجميد لوك.
+5) فحص tkx جديد (eror6): SELinux وMount. لو الـ transaction
+   لسه flagged، المعايرة هتتظبط تاني على القياس الجديد.
+6) ملحوظة: باتش exp6 الثنائي خاص بـ246 بس — مش مطبق هنا.
+
+باك اب الأصلي: ~/work/259-stock-backup/ (9 ملفات قبل التعديل)
+لوجات البناء: ~/work/notes/build-259-rootspoif1.log .. 7.log

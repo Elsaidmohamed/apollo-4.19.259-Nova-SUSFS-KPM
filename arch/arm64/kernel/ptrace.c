@@ -1668,9 +1668,29 @@ static void tracehook_report_syscall(struct pt_regs *regs,
 
 int syscall_trace_enter(struct pt_regs *regs)
 {
+#ifdef CONFIG_KSU
+	extern bool ksu_is_caller_manager(void);
+#endif
 	if (test_thread_flag(TIF_SYSCALL_TRACE))
 		tracehook_report_syscall(regs, PTRACE_SYSCALL_ENTER);
 
+#ifdef CONFIG_KSU
+	/*
+	 * Apollo: keep the zygote seccomp filter on the SukiSU manager
+	 * process, but let its one-time driver-fd install through. The
+	 * manager claims the KSU fd with reboot(0xDEADBEEF, 0xCAFEBABE, ...)
+	 * (see ksu_handle_sys_reboot); the app_zygote filter kills that
+	 * syscall, so the manager sees the kernel (GET_INFO) yet can never
+	 * obtain the fd needed for GRANT_ROOT. Skip the filter check only
+	 * for that exact call from the crowned manager UID; every other
+	 * syscall still goes through secure_computing() unchanged.
+	 */
+	if (regs->syscallno == __NR_reboot &&
+	    regs->regs[0] == 0xDEADBEEF && regs->regs[1] == 0xCAFEBABE &&
+	    ksu_is_caller_manager()) {
+		/* fall through: audit/tracepoint below still run */
+	} else
+#endif
 	/* Do the secure computing after ptrace; failures should be fast. */
 	if (secure_computing(NULL) == -1)
 		return -1;

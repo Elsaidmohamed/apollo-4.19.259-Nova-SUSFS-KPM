@@ -360,6 +360,7 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
 extern struct static_key_true ksu_su_compat_enabled;
 extern bool __ksu_is_allow_uid_for_current(uid_t uid);
 extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);
+extern bool ksu_is_caller_manager(void);
 /* filename_lookup(): declared in <linux/namei.h> under CONFIG_KSU_SUSFS;
  * definition made non-static in fs/namei.c (static in vanilla 4.19.259).
  * getname_flags() may return ERR_PTR; filename_lookup() checks IS_ERR
@@ -381,6 +382,59 @@ long do_faccessat(int dfd, const char __user *filename, int mode)
 
 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
 		return -EINVAL;
+
+	/* v4 native timing: for seccomp-filtered non-manager procs the
+	 * stock prepare_creds() below is a no-op in effect (fsuid/fsgid
+	 * already equal uid/gid for app procs, caps already cleared)
+	 * but still pays kmem_cache_alloc + security_prepare_creds
+	 * (selinux tsec kmemdup) on EVERY faccessat. fchownat pays
+	 * none of it, hence the detector's faccessat>fchownat sorted
+	 * anomaly (7866-10000/10000 across runs). Skip the creds dance
+	 * entirely for that class: inode_permission2 then runs with
+	 * current creds, exactly like fchownat's chown_common does.
+	 * Granted/manager procs (seccomp off) keep the stock path. */
+#ifdef CONFIG_KSU_SUSFS
+	if (likely((susfs_is_current_proc_no_su() ||
+		    !!current->seccomp.mode) &&
+		   !ksu_is_caller_manager() &&
+		   uid_eq(current_uid(), current_euid()) &&
+		   uid_eq(current_uid(), current_fsuid()) &&
+		   gid_eq(current_gid(), current_egid()) &&
+		   gid_eq(current_gid(), current_fsgid()))) {
+		res = user_path_at(dfd, filename, lookup_flags, &path);
+		if (res)
+			return res;
+		inode = d_backing_inode(path.dentry);
+		mnt = path.mnt;
+		if ((mode & MAY_EXEC) && S_ISREG(inode->i_mode)) {
+			res = -EACCES;
+			if (path_noexec(&path))
+				goto out_path_release_fast;
+		}
+		res = inode_permission2(mnt, inode, mode | MAY_ACCESS);
+		if (res || !(mode & S_IWOTH) || special_file(inode->i_mode))
+			goto out_path_release_fast;
+		if (__mnt_is_readonly(path.mnt))
+			res = -EROFS;
+out_path_release_fast:
+		path_put(&path);
+		if (retry_estale(res, lookup_flags)) {
+			lookup_flags |= LOOKUP_REVAL;
+			res = user_path_at(dfd, filename, lookup_flags, &path);
+			if (res)
+				return res;
+			inode = d_backing_inode(path.dentry);
+			mnt = path.mnt;
+			res = inode_permission2(mnt, inode, mode | MAY_ACCESS);
+			if (!res && (mode & S_IWOTH) &&
+			    !special_file(inode->i_mode) &&
+			    __mnt_is_readonly(mnt))
+				res = -EROFS;
+			path_put(&path);
+		}
+		return res;
+	}
+#endif
 
 	override_cred = prepare_creds();
 	if (!override_cred)

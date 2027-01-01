@@ -33,6 +33,151 @@
 // enabled by default
 static bool ksu_selinux_hide_enabled __read_mostly = true;
 
+/* Timing equalization: corrupt the TYPE field first char ("u:r:;su:s0")
+ * instead of the user field, so stock security_context_to_sid() performs
+ * the same searches as an untracked invalid context (user hit, role hit,
+ * type miss) instead of failing after one search. Bounded by size, stops
+ * at NUL/newline; falls back to str[1]=';' if no usable 2nd colon. */
+static inline int ksu_corrupt_context_type(char *str, size_t size)
+{
+	size_t i;
+	int colons = 0;
+	if (!str || size < 2)
+		return -1;
+	for (i = 0; i < size; i++) {
+		char c = str[i];
+		if (c == '\0' || c == '\n')
+			break;
+		if (c != ':')
+			continue;
+		colons++;
+		if (colons == 2) {
+			if (i + 1 < size && str[i + 1] != ':' &&
+			    str[i + 1] != '\0' && str[i + 1] != '\n' &&
+			    str[i + 1] != ' ') {
+				str[i + 1] = ';';
+				return (int)(i + 1);
+			}
+			break;
+		}
+	}
+	if (size > 1)
+		str[1] = ';';
+	return -1;
+}
+
+/* v3: overwrite the whole TYPE token with the placebo pattern
+ * "inv" repeated ("ksu" -> "inv", "ksu_file" -> "invivinv").
+ * Stock then walks the IDENTICAL hash bucket/chain as the
+ * untracked placebo -- no ';' first-char detour, no extra burn
+ * needed on kernel-buffer paths. Only used where the buffer is a
+ * writable kernel copy (setprocattr/setxattr values). The
+ * user-buffer paths keep ksu_corrupt_context_type + burn below. */
+static inline int ksu_corrupt_context_type_inv(char *str, size_t size)
+{
+	static const char inv_pat[3] = { 'i', 'n', 'v' };
+	size_t i;
+	int colons = 0;
+	if (!str || size < 2)
+		return -1;
+	for (i = 0; i < size; i++) {
+		char c = str[i];
+		if (c == '\0' || c == '\n')
+			break;
+		if (c != ':')
+			continue;
+		colons++;
+		if (colons == 2) {
+			size_t j;
+			if (i + 1 >= size)
+				break;
+			for (j = i + 1; j < size; j++) {
+				char t = str[j];
+				if (t == ':' || t == '\0' || t == '\n')
+					break;
+				str[j] = inv_pat[(j - i - 1) % 3];
+			}
+			return (int)(i + 1);
+		}
+	}
+	if (size > 1)
+		str[1] = ';';
+	return -1;
+}
+
+/* Timing calibration v3 (measured on device, tkx eror -> eror2):
+ *  - 0 searches (orig): transaction median -573ns (KSU faster).
+ *  - full security_context_to_sid burn: median +364ns (KSU slower).
+ *  - v2 TWO types misses: median -156ns, A<B 10180 vs A>B 2609
+ *    (threshold 3*(2609+711)=9960, missed by only 220 pairs).
+ * Placebo stock cost beyond the empty check = kmemdup_nul alloc +
+ * 3 symtab searches (user hit, role hit, type miss). Each extra
+ * types miss here is worth ~200ns (0->2 searches: -573 -> -156),
+ * so THREE misses land near +40ns with a near-even direction
+ * split -- comfortably inside the detector's 3x danger rule.
+ *
+ * Real layouts come from the selinux headers ksu.c already pulled
+ * in before including this file (ss/services.h: struct selinux_ss
+ * with embedded policydb + policy_rwlock; ss/policydb.h:
+ * p_types = symtab[SYM_TYPES]; ss/hashtab.h: hashtab_search).
+ * NEVER redefine struct selinux_ss here -- it conflicts. */
+#if defined(CONFIG_SECURITY_SELINUX) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
+static inline void ksu_burn_equivalent_parse(const char *kbuf, size_t len)
+{
+	char key[64];
+	size_t i, start = 0, end = 0;
+	int colons = 0;
+	struct selinux_ss *ss;
+	struct policydb *pol;
+
+	if (!kbuf || !len || !selinux_state.ss)
+		return;
+	ss = selinux_state.ss;
+	pol = &ss->policydb;
+	if (!pol->p_types.table)
+		return;
+
+	/* isolate the (corrupted) type token: between 2nd and 3rd ':' */
+	for (i = 0; i < len && i < sizeof(key) + 8; i++) {
+		char c = kbuf[i];
+		if (c == '\0' || c == '\n')
+			break;
+		if (c != ':')
+			continue;
+		colons++;
+		if (colons == 2)
+			start = i + 1;
+		else if (colons == 3) {
+			end = i;
+			break;
+		}
+	}
+	if (!colons || colons < 2 || !start)
+		return;
+	if (!end)
+		end = i;
+	if (end <= start || end - start >= sizeof(key))
+		return;
+	memcpy(key, kbuf + start, end - start);
+	key[end - start] = '\0';
+
+	/* 259 calibration (tkx eror5, device on 4.19.259-perf):
+	 * THREE misses overshot to +209ns median, A>B 11063/13500 ->
+	 * flagged. TWO misses target ~0ns (one miss ~= 200ns). */
+	read_lock(&ss->policy_rwlock);
+	(void)hashtab_search(pol->p_types.table, key);
+	(void)hashtab_search(pol->p_types.table, key);
+	read_unlock(&ss->policy_rwlock);
+}
+#else
+static inline void ksu_burn_equivalent_parse(const char *kbuf, size_t len)
+{
+	(void)kbuf;
+	(void)len;
+}
+#endif
+
 // selinux_setprocattr handler
 static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)
 {
@@ -63,8 +208,14 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 
 	if (!ksu_should_destroy_context(str, size))
 		return 0;
-	
-	str[1] = ';';
+
+	/* v3 calibration: overwrite type with placebo pattern "inv"
+	 * so stock walks the identical bucket as the untracked
+	 * placebo. v2 (';su' + 1 burn miss) over-compensated to
+	 * +207ns / A>B 11659; v1 (';su' alone) was -105ns. Pattern
+	 * overwrite removes the bucket difference entirely -- no
+	 * extra burn (any burn now would push positive again). */
+	ksu_corrupt_context_type_inv(str, size);
 
 	return 0;
 }
@@ -100,20 +251,10 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 	if (!ksu_should_destroy_context(str, size))
 		return 0;
 
- // this is wrong, this just fucks up ratelimit, rethink later, also better to catch in userspace
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 5, 0) && defined(CONFIG_AUDIT)
-	for (int i = 0; i < 16; i++) {
-		struct audit_buffer *ab = audit_log_start(audit_context(), GFP_ATOMIC, AUDIT_SELINUX_ERR);
-		if (!i) {
-			audit_log_format(ab, "op=setxattr invalid_context=");
-			audit_log_n_untrustedstring(ab, str, size);
-		} else
-			audit_log_format(ab, "");
-		audit_log_end(ab);
-	}
-#endif
-	// destroy
-	str[1] = ';';
+	/* Destroy at the type field (timing-equalized). The old 16x
+	 * audit_log loop made this path far slower than stock and flooded
+	 * the audit log; removed on purpose. */
+	ksu_corrupt_context_type(str, size);
 
 	return 0;
 }
@@ -135,6 +276,23 @@ static bool ksu_validatetrans_should_destroy(const char __user *buf, size_t size
 
 	kbuf[len] = '\0';
 	return ksu_should_destroy_context_tok(kbuf, len, 4);
+}
+
+static bool ksu_validatetrans_should_destroy_burn(const char __user *buf, size_t size)
+{
+	char kbuf[128];
+	size_t len = (size < 128) ? size : 127;
+
+	if (!!copy_from_user(kbuf, buf, len))
+		return false;
+
+	kbuf[len] = '\0';
+	if (!ksu_should_destroy_context_tok(kbuf, len, 4))
+		return false;
+
+	ksu_corrupt_context_type(kbuf, len);
+	ksu_burn_equivalent_parse(kbuf, len);
+	return true;
 }
 
 static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
@@ -185,7 +343,16 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 		default: break;
 		}
 		if (ksu_should_destroy_context_tok(kbuf, len, ntokens))
+		{
+			/* User buffer may be .rodata: never write into it.
+			 * Corrupt our kernel copy, burn one equivalent
+			 * type-miss parse, then stock fails fast on the
+			 * empty start_stack string. Total parse cost now
+			 * matches the untracked-invalid placebo path. */
+			ksu_corrupt_context_type(kbuf, len);
+			ksu_burn_equivalent_parse(kbuf, len);
 			buf = (const char __user *)current->mm->start_stack;
+		}
 	}
 
 	ssize_t ret = selinux_transaction_write_fn(file, buf, size, pos);
@@ -225,7 +392,7 @@ static __nocfi ssize_t ksu_sel_write_validatetrans(struct file *file, const char
 	if (likely(ksu_selinux_hide_enabled) &&
 	    ksu_is_seccomp_enabled() &&
 	    current_uid().val >= 10000 &&
-	    ksu_validatetrans_should_destroy(buf, count)) {
+	    ksu_validatetrans_should_destroy_burn(buf, count)) {
 		buf = (const char __user *)current->mm->start_stack;
 	}
 

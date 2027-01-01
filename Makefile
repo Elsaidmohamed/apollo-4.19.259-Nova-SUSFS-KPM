@@ -1203,9 +1203,13 @@ PHONY += $(vmlinux-dirs)
 $(vmlinux-dirs): prepare scripts
 	$(Q)$(MAKE) $(build)=$@ need-builtin=1
 
+ifeq ($(strip $(KERNELRELEASE_OVERRIDE)),)
+KERNELRELEASE_VALUE = $(KERNELVERSION)$(shell $(CONFIG_SHELL) $(srctree)/scripts/setlocalversion $(srctree) $(BRANCH) $(KMI_GENERATION))
+else
+KERNELRELEASE_VALUE = $(KERNELRELEASE_OVERRIDE)
+endif
 define filechk_kernel.release
-	echo "$(KERNELVERSION)$$($(CONFIG_SHELL) $(srctree)/scripts/setlocalversion \
-		$(srctree) $(BRANCH) $(KMI_GENERATION))"
+	echo "$(KERNELRELEASE_VALUE)"
 endef
 
 # Store (new) KERNELRELEASE string in include/config/kernel.release

@@ -110,6 +110,11 @@
 #include "extension/extension.h"
 #include "extension/cpu_spoof.h"
 #include "extension/umount_paths.h"
+bool ksu_is_caller_manager(void)
+{
+	return is_manager();
+}
+
 #include "extension/dynamic_manager.h"
 #ifdef KSU_CAN_USE_KPM
 #include "extension/kpm.h"
