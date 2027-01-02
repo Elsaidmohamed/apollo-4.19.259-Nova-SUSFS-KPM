@@ -42,12 +42,23 @@ scripts/config --file "${OUT_DIR}/.config" \
   -e KPERFEVENTS -e MILLET -e PERF_HUMANTASK -d LTO_CLANG -d LOCALVERSION_AUTO \
   -e XIAOMI_MIUI -d MI_MEMORY_SYSFS -e TASK_DELAY_ACCT -e MIUI_ZRAM_MEMORY_TRACKING \
   -d MODULE_SIG -e MI_FRAGMENTION
+# External memory (MMC/SDHCI-MSM) = stock Apollo ROM setting (user order
+# 2027-01-02: "شغلها"). Stock157 has CONFIG_MMC=y + CONFIG_MMC_SDHCI_MSM=y;
+# the 259 tree shipped with MMC off. Apollo has no SD slot (internal UFS is
+# a separate driver, untouched), so this only aligns the config with stock.
+scripts/config --file "${OUT_DIR}/.config" \
+  -e MMC -e MMC_BLOCK -e MMC_SDHCI -e MMC_SDHCI_IO_ACCESSORS \
+  -e MMC_SDHCI_PLTFM -e MMC_SDHCI_MSM -e MMC_CQHCI -e MMC_CQHCI_CRYPTO \
+  -e MMC_CQHCI_CRYPTO_QTI -e MMC_TEST \
+  --set-val MMC_BLOCK_MINORS 32 -e MMC_BLOCK_DEFERRED_RESUME
 make "${MAKE_ARGS[@]}" olddefconfig
 grep -q '^CONFIG_ARCH_KONA=y$' "${OUT_DIR}/.config"
 grep -q '^CONFIG_SECURITY_SELINUX=y$' "${OUT_DIR}/.config"
 grep -q '^CONFIG_KSU=y$' "${OUT_DIR}/.config"
 grep -q '^CONFIG_KSU_SUSFS=y$' "${OUT_DIR}/.config"
 grep -q '^CONFIG_KPM=y$' "${OUT_DIR}/.config"
+grep -q '^CONFIG_MMC=y$' "${OUT_DIR}/.config"
+grep -q '^CONFIG_MMC_SDHCI_MSM=y$' "${OUT_DIR}/.config"
 # VDSO offsets header race guard: signal.c needs vdso_offset_sigtramp from
 # include/generated/vdso-offsets.h, generated from vdso.so.dbg. Under -j the
 # header target can lag the signal.o compile. Pre-generate it if missing.

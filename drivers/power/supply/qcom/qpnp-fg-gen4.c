@@ -1027,9 +1027,26 @@ static int fg_gen4_get_prop_capacity(struct fg_dev *fg, int *val)
 		return 0;
 	}
 
-	if (chip->vbatt_low) {
+	if (chip->vbatt_low && fg->param.batt_ma >= 0) { /* Apollo 259 native fix: do not pin 0% while charging current flows */
 		*val = EMPTY_SOC;
 		return 0;
+	}
+
+	/*
+	 * Apollo 259 native fix (v3-B): when charging has started, the
+	 * vbatt_low condition is over by definition - clear the sticky
+	 * flag and the critical-low debounce right here, at the moment
+	 * the capacity is read, not only in the periodic monitor pass.
+	 * This is the user-visible path: with the charger plugged at 1%
+	 * the reported capacity must stop being pinned at EMPTY_SOC in
+	 * the very same read, without waiting for soc_monitor_work.
+	 */
+	if (chip->vbatt_low &&
+	    (fg->charge_status == POWER_SUPPLY_STATUS_CHARGING ||
+	     fg->param.batt_ma < 0)) {
+		pr_debug("charging detected, clear sticky vbatt_low at capacity read\n");
+		chip->vbatt_low = false;
+		chip->vbat_critical_low_count = 0;
 	}
 
 	if (fg->charge_full) {
@@ -3787,6 +3804,21 @@ static irqreturn_t fg_vbatt_low_irq_handler(int irq, void *data)
 		} else {
 			fg_gen4_set_vbatt_low(chip);
 		}
+	} else {
+		/*
+		 * Apollo 259 native fix: the vbatt-low IRQ only fires on a
+		 * falling crossing, so a healthy voltage reading here means
+		 * the battery has recovered above the cutoff threshold.
+		 * The debounce counter was previously only cleared at
+		 * driver shutdown, so five unrelated transient sags under
+		 * heavy load permanently armed rapid SOC decrease for the
+		 * rest of the boot session. Clear it on recovery so the
+		 * debounce behaves as a real time window.
+		 */
+		if (chip->vbat_critical_low_count)
+			pr_debug("vbatt recovered to %d mV, clear critical low count\n",
+					vbatt_mv);
+		chip->vbat_critical_low_count = 0;
 	}
 
 	if (batt_psy_initialized(fg))
@@ -5176,8 +5208,7 @@ static int fg_psy_get_property(struct power_supply *psy,
 					&& fg->charge_status != POWER_SUPPLY_STATUS_CHARGING) {
 					fg->shutdown_delay = true;
 					pval->intval = 1;
-				} else if (fg->charge_status == POWER_SUPPLY_STATUS_CHARGING
-								&& fg->shutdown_delay) {
+				} else if ((fg->charge_status == POWER_SUPPLY_STATUS_CHARGING || fg->param.batt_ma < 0) && fg->shutdown_delay) { /* Apollo 259 native fix: also clear when charging current seen, not only charge_status */
 					fg->shutdown_delay = false;
 					shutdown_delay_cancel = true;
 					pval->intval = 1;
@@ -7049,6 +7080,24 @@ static void fg_battery_soc_smooth_tracking(struct fg_gen4_chip *chip)
 
 	soc_changed = min(1, delta_time);
 
+	/*
+	 * Apollo 259 native fix (v3-E): steady the charging climb.
+	 * The stock delta_time uses time_since_last_change measured from
+	 * the last call of this function, and this function only runs
+	 * from soc_monitor_work (10 s cadence, 1 s at <=2% in v3-D).
+	 * With the 1 s low-SOC polling, time_since_last_change can reach
+	 * the /20 threshold (>=20 s) while raw SOC is still catching up,
+	 * so on the charger the reported % stepped every pass - the
+	 * user-visible "percentage rises too fast on charge". Bound the
+	 * CHARGING step to at most 1% per 20 s of wall time: the step
+	 * still happens (never frozen at 1%), it just cannot run away.
+	 * Discharge steps are intentionally left untouched (stock
+	 * behaviour) so low-battery reporting stays responsive.
+	 */
+	if (fg->param.batt_ma < 0 && last_batt_soc < fg->param.batt_raw_soc &&
+	    time_since_last_change_sec < 20)
+		soc_changed = 0;
+
 	if (last_batt_soc >= 0) {
 		if (last_batt_soc != 100
 				&& fg->param.batt_raw_soc >= 95
@@ -7117,6 +7166,26 @@ static void fg_battery_soc_smooth_tracking(struct fg_gen4_chip *chip)
 
 		pr_debug("last_smooth_batt_soc:%d, smooth_batt_soc:%d\n", last_smooth_batt_soc, fg->param.smooth_batt_soc);
 
+		/* Apollo 259 native fix: low-SOC charging resync so % climbs on charger without reboot */
+		if (fg->param.batt_ma < 0 && fg->param.batt_raw_soc > 1 && fg->param.batt_raw_soc > last_batt_soc && last_smooth_batt_soc <= 1) {
+			fg->param.smooth_batt_soc = last_batt_soc + SCALE_SOC;
+			if (fg->param.smooth_batt_soc > 100) fg->param.smooth_batt_soc = 100;
+		}
+		/*
+		 * Apollo 259 native fix (v3-C): the resync above required
+		 * raw_soc > 1, so when vbatt_low was still pinning the raw
+		 * read at 0 the smooth value stayed stuck at 1% forever.
+		 * Now that the capacity path unpins as soon as charging is
+		 * seen (v3-B), a charging battery whose raw SOC has left
+		 * the pinned 0 must resync even from exactly 1% - walk up
+		 * one step per pass instead of staying frozen.
+		 */
+		if (fg->param.batt_ma < 0 && last_smooth_batt_soc <= 1 &&
+		    fg->param.batt_raw_soc > last_batt_soc &&
+		    fg->param.batt_raw_soc > 0) {
+			fg->param.smooth_batt_soc = last_batt_soc + DETAL_SOC;
+			if (fg->param.smooth_batt_soc > 100) fg->param.smooth_batt_soc = 100;
+		}
 		if (last_smooth_batt_soc > 0) {
 			/*compare with last soc. avoid soc jump*/
 			if ((fg->param.smooth_batt_soc - last_smooth_batt_soc) > 1) {
@@ -7234,6 +7303,16 @@ static void soc_monitor_work(struct work_struct *work)
 	struct fg_gen4_chip *chip = container_of(fg, struct fg_gen4_chip, fg);
 
 	// Update battery information
+	/*
+	 * Apollo 259 native fix (v3-A): refresh charge_status BEFORE the
+	 * capacity read. fg->charge_status is only updated by the charger
+	 * notifier, which can lag; when the user plugs the charger at 1%
+	 * the capacity path below still saw the stale DISCHARGING state
+	 * for up to a full monitor period and kept reporting the pinned
+	 * value. Reading the live status here makes the same pass see
+	 * the charger immediately.
+	 */
+	get_batt_psy_props(fg);
 	rc = fg_get_battery_current(fg, &fg->param.batt_ma);
 	if (rc < 0)
 		pr_err("failded to get battery current, rc=%d\n", rc);
@@ -7259,6 +7338,40 @@ static void soc_monitor_work(struct work_struct *work)
 			pr_err("fg_dynamic_set_cutoff_voltage set failed\n");
 	}
 
+	/*
+	 * Apollo 259 native fix: vbatt_low was only ever set, never
+	 * cleared, so a single transient filtered-voltage failure or a
+	 * momentary dip below empty_volt_mv in fg_gen4_set_vbatt_low()
+	 * pinned reported capacity at 0% (shown as 1% by the shutdown
+	 * delay path) for the rest of the boot. The monitor work runs
+	 * periodically, so re-evaluate here: when the filtered voltage
+	 * is healthy again (at/above cutoff) or charging has started,
+	 * the low-voltage condition is over and both the sticky flag
+	 * and the critical-low debounce counter must be cleared.
+	 */
+	{
+		int vbatt_flt_mv, rc2;
+
+		rc2 = fg_get_sram_prop(fg, FG_SRAM_VBAT_FLT, &vbatt_flt_mv);
+		if (!rc2) {
+			vbatt_flt_mv /= 1000;
+			if (vbatt_flt_mv >= chip->dt.cutoff_volt_mv ||
+			    fg->param.batt_ma < 0) {
+				if (chip->vbatt_low)
+					pr_debug("vbatt recovered (%d mV), clear vbatt_low\n",
+							vbatt_flt_mv);
+				chip->vbatt_low = false;
+				chip->vbat_critical_low_count = 0;
+				/* Apollo 259 native fix: disarm rapid SOC on recovery + restore slope/cutoff */
+				if (chip->rapid_soc_dec_en) {
+					int rc3 = fg_gen4_rapid_soc_config(chip, false);
+					if (rc3 < 0) pr_err("failed to disarm rapid SOC rc=%d\n", rc3);
+					else chip->rapid_soc_dec_en = chip->dt.rapid_soc_dec_en;
+				}
+			}
+		}
+	}
+
 	if (fg->soc_reporting_ready)
 		fg_battery_soc_smooth_tracking(chip);
 
@@ -7270,6 +7383,18 @@ static void soc_monitor_work(struct work_struct *work)
 		if (!fg->soc_reporting_ready)
 			schedule_delayed_work(&fg->soc_monitor_work,
 				msecs_to_jiffies(MONITOR_SOC_WAIT_READY));
+		else if (fg->param.batt_soc <= 2)
+			/*
+			 * Apollo 259 native fix (v3-D): at <=2% the 10 s
+			 * monitor cadence is the visible "stuck at 1%"
+			 * lag. Poll every 1 s in this band so plug-in,
+			 * unpin and the first percent steps feel
+			 * immediate; the band is left automatically as
+			 * SOC climbs above 2 (charging) or the device
+			 * shuts down (discharging).
+			 */
+			schedule_delayed_work(&fg->soc_monitor_work,
+				msecs_to_jiffies(1000));
 		else
 			schedule_delayed_work(&fg->soc_monitor_work,
 				msecs_to_jiffies(MONITOR_SOC_WAIT_PER_MS));
